@@ -2,9 +2,11 @@ import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
 import sfMeta from '@superfluid-finance/metadata';
-import { createPublicClient, http, type PublicClient, getContract } from 'viem';
-import { parseAbi } from 'viem';
-import { recordSubgraphQuery, recordRpcCall } from './metrics';
+import {
+  BaseError, ContractFunctionZeroDataError, createPublicClient, http, parseAbi,
+  type Address, type PublicClient
+} from 'viem';
+import { recordSubgraphQuery, recordRpcCall, rpcAttempts } from './metrics';
 
 // ERC20 ABI for balanceOf call
 const ERC20_ABI = parseAbi([
@@ -53,18 +55,18 @@ export function getRpcUrl(networkName: string): string {
 }
 
 // Create Viem Public Client for a network
-export function createRpcClient(networkName: string): PublicClient {
+export function createRpcClient(networkName: string, snapshotChainId?: number): PublicClient {
   const rpcUrl = getRpcUrl(networkName);
   
   // Create client with built-in retry logic
   return createPublicClient({
     transport: http(rpcUrl, { 
+      onFetchRequest() {
+        if (snapshotChainId) rpcAttempts.inc({ chain_id: snapshotChainId.toString() });
+      },
       retryCount: 3,       // Viem will retry failed requests up to 3 times
       retryDelay: 1000     // Initial delay before first retry (ms)
-    }),
-    batch: {
-      multicall: true
-    }
+    })
   });
 }
 
@@ -128,105 +130,94 @@ export async function queryAllPages<T>(
   }
 }
 
-// Batch fetch balances via RPC
+// Use the canonical deployment explicitly. The client has no chain metadata
+// and viem would silently skip automatic multicall batching.
+const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+
+async function measureRpc<T>(chainId: number, call: () => Promise<T>): Promise<T> {
+  const start = performance.now();
+  let success = false;
+  try {
+    const result = await call();
+    success = true;
+    return result;
+  } finally {
+    recordRpcCall(chainId, (performance.now() - start) / 1000, success);
+  }
+}
+
 export async function batchFetchBalances(
   client: PublicClient,
   tokenAddress: string,
   accounts: string[],
   batchSize: number,
-  chainId?: number
-): Promise<{ 
-  balances: Record<string, string>, 
-  blockNumber: number,
-  stats: { totalTime: number, batchCount: number, maxBatchTime: number }
-}> {
-  const startTime = Date.now();
-  let success = false;
-  
-  try {
-    const balances: Record<string, string> = {};
-    
-    let totalTime = 0;
-    let maxBatchTime = 0;
-    let batchCount = 0;
-    let blockNumber = 0;
-    
-    // Create an ERC20 contract instance
-    const erc20Contract = getContract({
-      address: tokenAddress as `0x${string}`,
-      abi: ERC20_ABI,
-      client
-    });
-    
-    // Get current block number first to ensure atomicity
-    try {
-      blockNumber = Number(await client.getBlockNumber());
-    } catch (error) {
-      console.error('Failed to get block number:', error);
-      throw new Error('Could not get current block number');
-    }
-    
-    // Process in batches
-    const totalBatches = Math.ceil(accounts.length / batchSize);
-    process.stdout.write(`Fetching balances at block ${blockNumber} - ${totalBatches} batches of ${batchSize}`);
-    
-    for (let i = 0; i < accounts.length; i += batchSize) {
-      batchCount++;
-      const batchAccounts = accounts.slice(i, i + batchSize);
-      const batchStart = performance.now();
-      
-      try {
-        // Make batch call to balanceOf for all accounts in this batch
-        const batchResults = await Promise.all(
-          batchAccounts.map(account => 
-            erc20Contract.read.balanceOf(
-              [account as `0x${string}`], 
-              { blockNumber: BigInt(blockNumber) }
-            )
-            .then(balance => ({ account, balance: balance.toString() }))
-            .catch(err => {
-              console.error(`Error fetching balance for ${account}:`, err);
-              throw err; // Let viem's retry handle this
-            })
-          )
-        );
-        
-        // Calculate batch time
-        const batchTime = performance.now() - batchStart;
-        totalTime += batchTime;
-        maxBatchTime = Math.max(maxBatchTime, batchTime);
-        
-        // Add results to balances map
-        batchResults.forEach(result => {
-          balances[result.account] = result.balance;
-        });
-        
-        process.stdout.write(".");
-      } catch (error) {
-        console.error(`Failed to process batch ${batchCount}/${totalBatches}`);
-        process.stdout.write("x");
-      }
-    }
-    
-    console.log("");
-    
-    success = true;
-    return { 
-      balances,
-      blockNumber,
-      stats: {
-        totalTime,
-        batchCount,
-        maxBatchTime
-      }
-    };
-  } finally {
-    // Record metrics if chainId is provided
-    if (chainId) {
-      const duration = (Date.now() - startTime) / 1000;
-      recordRpcCall(chainId, duration, success);
-    }
+  chainId: number,
+  blockNumber: bigint
+): Promise<Record<string, string>> {
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+    throw new Error('RPC_BATCH_SIZE must be a positive integer');
   }
+
+  const balances: Record<string, string> = {};
+  let useMulticall = true;
+  let waitedForBlock = false;
+  for (let i = 0; i < accounts.length;) {
+    const batch = accounts.slice(i, i + batchSize);
+    const contracts = batch.map(account => ({
+      address: tokenAddress as Address,
+      abi: ERC20_ABI,
+      functionName: 'balanceOf',
+      args: [account as Address]
+    } as const));
+
+    let results: readonly bigint[];
+    if (useMulticall) {
+      try {
+        results = await measureRpc(chainId, () => client.multicall({
+          contracts,
+          blockNumber,
+          multicallAddress: MULTICALL3,
+          batchSize: 0, // Already split by account count above.
+          allowFailure: false
+        }));
+      } catch (error) {
+        if (!(error instanceof BaseError)) throw error;
+
+        // A subgraph can briefly lead the RPC node, especially on Avalanche.
+        if (!waitedForBlock && /not accepted yet|header not found|block not found/i.test(error.details ?? '')) {
+          waitedForBlock = true;
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          continue;
+        }
+
+        // Some providers cap eth_call gas. Retry the same offset and keep
+        // the smaller size for the remainder of this token.
+        if (batch.length > 1 && /out of gas|gas required exceeds allowance/i.test(error.details ?? '')) {
+          batchSize = Math.ceil(batch.length / 2);
+          console.warn(`Reducing Multicall3 batch size to ${batchSize} on chain ${chainId}`);
+          continue;
+        }
+
+        // Confirm an absent deployment before falling back to individual calls.
+        const emptyData = error.walk(e => e instanceof ContractFunctionZeroDataError);
+        if (!emptyData) throw error;
+        const code = await measureRpc(chainId, () => client.getCode({ address: MULTICALL3, blockNumber }));
+        if (code) throw error;
+        console.warn(`Multicall3 unavailable on chain ${chainId}, using direct reads`);
+        useMulticall = false;
+        continue;
+      }
+    } else {
+      results = await Promise.all(contracts.map(contract =>
+        measureRpc(chainId, () => client.readContract({ ...contract, blockNumber }))
+      ));
+    }
+    results.forEach((value, index) => {
+      balances[batch[index]] = value.toString();
+    });
+    i += batch.length;
+  }
+  return balances;
 }
 
 // Calculate net flow rate from an account token snapshot

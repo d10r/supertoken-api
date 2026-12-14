@@ -96,20 +96,22 @@ Configure the application by setting the following environment variables in the 
 - `CHAINS`: Comma-separated list of supported chains (network names from @superfluid-finance/metadata)
 - `UPDATE_INTERVAL`: Snapshot update interval in seconds (default: 3600 = every hour)
 - `PORT`: Port for the API server (default: 3000)
-- `RPC_BATCH_SIZE`: Number of accounts to include in each RPC batch call for balance verification (default: 100)
+- `RPC_BATCH_SIZE`: Maximum accounts per Multicall3 request (default 100). The job reduces this limit for the rest of the token snapshot if the provider reports an out-of-gas error.
 
 ## How It Works
 
-1. The application periodically queries the Superfluid subgraph for account token snapshots
-2. For each token holder, it calculates the current balance using:
-   - The balance at the last update time
-   - The net flow rate (for streaming)
-   - Connected pool memberships (for distribution agreements)
-3. It then verifies the balances by making RPC calls to the blockchain
-4. The results are stored in memory and persisted to JSON files
-5. The API serves this data with filtering and pagination
+1. The first page of account token snapshots supplies the indexed block number. Subsequent pages and balance reads use that same block.
+2. Accounts with zero net flow and no connected pool memberships use the subgraph balance. Other accounts use `balanceOf` through Multicall3.
+3. If the canonical Multicall3 address has no code at that block, the job uses individual reads. An unrecovered RPC or subcall failure leaves the previous token snapshot in place.
+4. The API serves completed snapshots from memory and stores them in JSON files.
+
+### Snapshot RPC metrics
+
+Use `snapshot_rpc_attempts_total` for HTTP request volume including transport retries. The `rpc_calls_total` counter and `rpc_call_duration_seconds` histogram now measure individual RPC operations instead of whole token refreshes. A failed operation followed by a smaller batch contributes to the failure count even when the snapshot succeeds.
 
 ## Development
+
+Run `npm test` for offline regression tests and `npm run build` for TypeScript checks and compilation.
 
 ### Running in Development Mode
 

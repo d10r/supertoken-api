@@ -10,7 +10,6 @@ import {
   AccountTokenSnapshot
 } from './utils';
 import { updateDataTimestamp } from './metrics';
-import sfMeta from '@superfluid-finance/metadata';
 import type { NetworkMetaData } from '@superfluid-finance/metadata/module/networks/list';
 
 // In-memory cache of token holders
@@ -29,12 +28,15 @@ export async function takeSnapshot(
     const chainName = network.name;
     const subgraphUrl = getSubgraphUrl(chainName);
     
-    // Fetch all token holders from the subgraph - we still need this for netFlowRate info
+    // The first page and its metadata share a block. Pin later pages and RPC reads to it.
+    let blockNumber = 0;
     process.stdout.write(`Querying subgraph for account token snapshots`);
     const snapshots = await queryAllPages<AccountTokenSnapshot>(
       // Query function with pagination
       (lastId) => `{
+        _meta { block { number } }
         accountTokenSnapshots(
+          ${blockNumber ? `block: { number: ${blockNumber} }` : ''}
           first: 1000,
           where: {token: "${tokenAddress.toLowerCase()}", id_gt: "${lastId}"},
           orderBy: id,
@@ -43,7 +45,6 @@ export async function takeSnapshot(
           id
           totalNetFlowRate
           balanceUntilUpdatedAt
-          updatedAtBlockNumber
           account {
             id
             poolMemberships(first: 256 where: {isConnected: true pool_: {token: "${tokenAddress.toLowerCase()}"}}) {
@@ -56,7 +57,16 @@ export async function takeSnapshot(
         }
       }`,
       // Extract items from response
-      (response) => response.data.data.accountTokenSnapshots || [],
+      (response) => {
+        const data = response.data.data;
+        if (!blockNumber) {
+          blockNumber = data._meta?.block?.number;
+          if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
+            throw new Error('Missing or invalid subgraph block number');
+          }
+        }
+        return data.accountTokenSnapshots;
+      },
       // Return the item as is
       (item) => item,
       subgraphUrl,
@@ -83,74 +93,25 @@ export async function takeSnapshot(
     
     console.log(`Accounts: ${snapshots.length} total (${accountsWithPools} with pools, ${accountsWithoutPools} without, ${accountsWithNonZeroFlowRate} with non-zero flow rate)`);
     
-    const rpcClient = createRpcClient(chainName);
-    
-    // Determine which accounts need RPC balance verification and which can use subgraph data directly
-    const accountsNeedingRpc: string[] = [];
-    const subgraphBalances: Record<string, string> = {};
-    
-    // First, get current block number to compare with updatedAtBlockNumber
-    const currentBlockNumber = Number(await rpcClient.getBlockNumber());
-    
-    // Determine which accounts need RPC verification and which can use subgraph data
-    snapshots.forEach(snapshot => {
-      const account = snapshot.account.id;
-      const snapshotBlockNumber = Number(snapshot.updatedAtBlockNumber);
-      const hasNoFlowRate = snapshot.totalNetFlowRate === "0";
-      const hasNoPools = !snapshot.account.poolMemberships || snapshot.account.poolMemberships.length === 0;
-      
-      // If the snapshot is current or older, has no flow rate, and no pool memberships, use subgraph data
-      if (snapshotBlockNumber <= currentBlockNumber && hasNoFlowRate && hasNoPools) {
-        subgraphBalances[account] = snapshot.balanceUntilUpdatedAt;
-      } else {
-        accountsNeedingRpc.push(account);
-      }
-    });
-    
-    console.log(`Using subgraph data for ${Object.keys(subgraphBalances).length} accounts, fetching ${accountsNeedingRpc.length} via RPC`);
-    
-    // Only fetch balances via RPC for accounts that need it
-    let rpcBalances: Record<string, string> = {};
-    let blockNumber = currentBlockNumber;
-    let stats = { totalTime: 0, batchCount: 0, maxBatchTime: 0 };
-    
-    // If we need RPC data, fetch it - abort on failure
-    if (accountsNeedingRpc.length > 0) {
-      try {
-        const rpcResult = await batchFetchBalances(
-          rpcClient,
-          tokenAddress,
-          accountsNeedingRpc,
-          rpcBatchSize,
-          chainId
-        );
-        
-        rpcBalances = rpcResult.balances;
-        blockNumber = rpcResult.blockNumber;
-        stats = rpcResult.stats;
-        
-        // Log RPC batch stats
-        console.log(`Stats: block=${blockNumber}, batches=${stats.batchCount}, time=${stats.totalTime.toFixed(0)}ms`);
-      } catch (error) {
-        console.error(`Error fetching balances: ${error instanceof Error ? error.message : String(error)}`);
-        console.error(`Snapshot failed. Will keep previous data until next update.`);
-        // Abort the update for this token
-        return;
-      }
-    } else {
-      console.log(`No RPC queries needed for this token`);
-    }
-    
-    // Combine balances from both sources
-    const combinedBalances: Record<string, string> = {
-      ...subgraphBalances,
-      ...rpcBalances
-    };
-    
+    const accountsNeedingRpc = snapshots
+      .filter(s => s.totalNetFlowRate !== "0" || s.account.poolMemberships.length > 0)
+      .map(s => s.account.id);
+    console.log(`Fetching ${accountsNeedingRpc.length} balances via RPC at block ${blockNumber}`);
+
+    // Any failed batch aborts this token before either cache is updated.
+    const rpcBalances = await batchFetchBalances(
+      createRpcClient(chainName, chainId),
+      tokenAddress,
+      accountsNeedingRpc,
+      rpcBatchSize,
+      chainId,
+      BigInt(blockNumber)
+    );
+
     // Create holder objects with balances from both sources and flow rates from the subgraph
     const holders: TokenHolder[] = snapshots.map(snapshot => {
       const address = snapshot.account.id;
-      const balance = combinedBalances[address] || "0";
+      const balance = rpcBalances[address] ?? snapshot.balanceUntilUpdatedAt;
       return {
         address,
         balance,

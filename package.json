@@ -12,6 +12,7 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
+    "test": "node --require ts-node/register/transpile-only --test test/*.test.cjs",
     "start": "node dist/index.js",
     "dev": "ts-node src/index.ts"
   },

@@ -44,16 +44,23 @@ export const subgraphDuration = new client.Histogram({
 });
 
 // RPC metrics
+export const rpcAttempts = new client.Counter({
+  name: 'snapshot_rpc_attempts_total',
+  help: 'Snapshot RPC HTTP requests including transport retries',
+  labelNames: ['chain_id'],
+  registers: [register]
+});
+
 export const rpcCalls = new client.Counter({
   name: 'rpc_calls_total',
-  help: 'Total number of RPC calls',
+  help: 'Snapshot RPC operations by outcome, excluding transport retries',
   labelNames: ['chain_id', 'status'],
   registers: [register]
 });
 
 export const rpcDuration = new client.Histogram({
   name: 'rpc_call_duration_seconds',
-  help: 'RPC call duration in seconds',
+  help: 'Snapshot RPC operation duration in seconds, including retries',
   labelNames: ['chain_id'],
   buckets: [0.1, 0.5, 1, 2, 5, 10, 30],
   registers: [register]
